@@ -23,7 +23,7 @@ This document summarizes all fixes, features, performance optimizations, and UI 
 - **Resolution & FPS presets**:
   - **Export Quality**: `Original`, `480p`, `720p`, `1080p` (native-resolution rendering preserving aspect ratio and even H.264 dimensions).
   - **Export FPS**: `12`, `24`, `30` (default `24`).
-- **Higher export quality**: Prefers High/Main H.264 profiles (`avc1.640034`, `avc1.640033`, `avc1.64002a`, `avc1.4d002a`) before Baseline, uses `bitrateMode: "constant"` + `latencyMode: "quality"`, scales bitrate by resolution × FPS (`~0.45 bpp`, `8–40 Mbps`), and places keyframes every 1 second.
+- **Higher export quality**: Prefers WebCodecs `bitrateMode: "quantizer"` (`avc` QP 18 for zero rate-control blurring), falls back to High/Main H.264 profiles (`avc1.640034`, `avc1.640033`, `avc1.64002a`, `avc1.4d002a`) with `bitrateMode: "constant"` + `latencyMode: "quality"` (`~0.6 bpp`, `12–50 Mbps`), keyframes every 1 second, VP9-in-MP4 WebCodecs fallback (`vp09.00.41.08`), and `[Export]` console diagnostics.
 - **Locked settings during export**: `refresh()` defers updates while exporting and `ASCIIStyles.setLocked(true/false)` freezes style settings so UI changes never affect an in-progress export.
 - **Safe filenames**: Sanitized download filenames (`ASCII_YYYY-MM-DD_HH-MM-SS.mp4` / `.png`).
 - **MediaRecorder fallback quality**: Added `MediaRecorder.isTypeSupported()` format detection (`.mp4`/`.webm`), explicit `videoBitsPerSecond`, selected `exportFPS`, and auto-stop on video `ended`.

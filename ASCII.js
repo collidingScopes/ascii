@@ -945,10 +945,10 @@ function supportsWebCodecsMp4(){
 }
 
 async function getSupportedVideoEncoderConfig(videoWidth, videoHeight, fps){
-    // High bitrate scaled by both resolution AND fps (~0.45 bpp) for razor-sharp ASCII/halftone edges
-    const bitrate = Math.min(40_000_000, Math.max(8_000_000, Math.round(videoWidth * videoHeight * fps * 0.45)));
-    // Prefer High / Main H.264 profiles for cleaner compression & sharper text before Baseline
-    const codecs = [
+    // Very high bitrate scaled by resolution * fps (~0.6 bpp) for razor-sharp ASCII/halftone edges
+    const bitrate = Math.min(50_000_000, Math.max(12_000_000, Math.round(videoWidth * videoHeight * fps * 0.6)));
+    // Prefer High / Main H.264 profiles for crispest entropy coding & text edges before Baseline
+    const avcCodecs = [
         "avc1.640034",
         "avc1.640033",
         "avc1.64002a",
@@ -958,11 +958,39 @@ async function getSupportedVideoEncoderConfig(videoWidth, videoHeight, fps){
         "avc1.42001f",
     ];
 
-    for(const codec of codecs){
-        // Prefer CBR ("constant") + quality latencyMode so hardware encoders don't aggressively blur thin text edges
+    const probe = async (config, muxerCodec, mode) => {
+        try {
+            if(typeof VideoEncoder.isConfigSupported === "function"){
+                const support = await VideoEncoder.isConfigSupported(config);
+                if(support && support.supported){
+                    return { config: support.config || config, muxerCodec, mode };
+                }
+            } else {
+                return { config, muxerCodec, mode };
+            }
+        } catch (err) {
+            // Try next candidate
+        }
+        return null;
+    };
+
+    // 1. Best quality: H.264 fixed-quantizer mode (zero rate-control blurring on text/dots)
+    for(const codec of avcCodecs){
+        for(const hw of ["no-preference", "prefer-software", "prefer-hardware"]){
+            const hit = await probe(
+                { codec, width: videoWidth, height: videoHeight, framerate: fps, bitrateMode: "quantizer", latencyMode: "quality", hardwareAcceleration: hw },
+                "avc",
+                "quantizer"
+            );
+            if(hit) return hit;
+        }
+    }
+
+    // 2. Next best: H.264 CBR with quality latencyMode (avoid forcing low-quality HW encoders first)
+    for(const codec of avcCodecs){
         const candidates = [
-            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality", hardwareAcceleration: "prefer-hardware" },
-            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", hardwareAcceleration: "prefer-hardware" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality", hardwareAcceleration: "no-preference" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality", hardwareAcceleration: "prefer-software" },
             { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality" },
             { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant" },
             { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "variable", latencyMode: "quality" },
@@ -970,20 +998,22 @@ async function getSupportedVideoEncoderConfig(videoWidth, videoHeight, fps){
             { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps },
         ];
         for(const config of candidates){
-            try {
-                if(typeof VideoEncoder.isConfigSupported === "function"){
-                    const support = await VideoEncoder.isConfigSupported(config);
-                    if(support && support.supported){
-                        return support.config || config;
-                    }
-                } else {
-                    return config;
-                }
-            } catch (err) {
-                // Try next codec candidate
-            }
+            const hit = await probe(config, "avc", config.bitrateMode || "default");
+            if(hit) return hit;
         }
     }
+
+    // 3. Fallback WebCodecs codec inside MP4: VP9 (sharper than MediaRecorder)
+    const vp9Candidates = [
+        { config: { codec: "vp09.00.41.08", width: videoWidth, height: videoHeight, framerate: fps, bitrateMode: "quantizer", latencyMode: "quality" }, mode: "vp9-quantizer" },
+        { config: { codec: "vp09.00.41.08", width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality" }, mode: "constant" },
+        { config: { codec: "vp09.00.10.08", width: videoWidth, height: videoHeight, bitrate, framerate: fps }, mode: "default" },
+    ];
+    for(const cand of vp9Candidates){
+        const hit = await probe(cand.config, "vp9", cand.mode);
+        if(hit) return hit;
+    }
+
     return null;
 }
 
@@ -1207,9 +1237,9 @@ async function exportVideoDirect(video){
     };
 
     try {
-        const encoderConfig = await getSupportedVideoEncoderConfig(videoWidth, videoHeight, fps);
-        if(!encoderConfig){
-            console.warn("WebCodecs H.264 encoder not supported; falling back to MediaRecorder.");
+        const chosen = await getSupportedVideoEncoderConfig(videoWidth, videoHeight, fps);
+        if(!chosen){
+            console.warn("[Export] WebCodecs encoder not supported; falling back to MediaRecorder.");
             fellBackToRecorder = true;
             directExportInProgress = false;
             restoreCanvasState();
@@ -1218,10 +1248,24 @@ async function exportVideoDirect(video){
             return;
         }
 
+        const encoderConfig = chosen.config;
+        const muxerCodec = chosen.muxerCodec;
+        const encodeMode = chosen.mode;
+        console.log("[Export] Direct MP4 config:", {
+            muxerCodec,
+            codec: encoderConfig.codec,
+            mode: encodeMode,
+            width: videoWidth,
+            height: videoHeight,
+            fps,
+            bitrate: encoderConfig.bitrate || "quantizer",
+            hardwareAcceleration: encoderConfig.hardwareAcceleration || "default",
+        });
+
         localMuxer = new Mp4Muxer.Muxer({
             target: new Mp4Muxer.ArrayBufferTarget(),
             video: {
-                codec: "avc",
+                codec: muxerCodec,
                 width: videoWidth,
                 height: videoHeight,
             },
@@ -1266,7 +1310,13 @@ async function exportVideoDirect(video){
 
             // Keyframe every 1s keeps thin ASCII edges crisp throughout the video
             const keyFrame = (i % fps) === 0;
-            localEncoder.encode(frame, { keyFrame });
+            const encodeOpts = { keyFrame };
+            if(encodeMode === "quantizer" && muxerCodec === "avc"){
+                encodeOpts.avc = { quantizer: 18 };
+            } else if(encodeMode === "vp9-quantizer" && muxerCodec === "vp9"){
+                encodeOpts.vp9 = { quantizer: 20 };
+            }
+            localEncoder.encode(frame, encodeOpts);
             frame.close();
 
             if(localEncoder.encodeQueueSize > 16){
@@ -1315,6 +1365,7 @@ async function exportVideoDirect(video){
 
             const buffer = localMuxer.target.buffer;
             finishedBlob = new Blob([buffer], { type: "video/mp4" });
+            console.log(`[Export] Done: ${(finishedBlob.size / (1024 * 1024)).toFixed(2)} MB (${videoWidth}x${videoHeight} @ ${fps}fps, ${encoderConfig.codec})`);
             downloadBlob(finishedBlob, "mp4");
 
             showExportUI("Export complete! Saved to your downloads folder.", 100, "100% • Done", false);
@@ -1369,6 +1420,8 @@ async function exportVideoDirect(video){
 }
 
 var activeRecordFps = 24;
+var activeRecordMode = "default";
+var activeRecordMuxerCodec = "avc";
 
 // Live WebCodecs canvas recording (used for Webcam stream)
 async function recordVideoMuxer() {
@@ -1383,17 +1436,21 @@ async function recordVideoMuxer() {
     frameNumber = 0;
     activeRecordFps = Number(obj.exportFPS) || videofps || 24;
 
-    const encoderConfig = await getSupportedVideoEncoderConfig(videoWidth, videoHeight, activeRecordFps);
-    if(!encoderConfig){
-        console.warn("WebCodecs H.264 encoder unavailable; falling back to MediaRecorder.");
+    const chosen = await getSupportedVideoEncoderConfig(videoWidth, videoHeight, activeRecordFps);
+    if(!chosen){
+        console.warn("[Export] WebCodecs encoder unavailable; falling back to MediaRecorder.");
         startMobileRecording();
         return;
     }
 
+    const encoderConfig = chosen.config;
+    activeRecordMode = chosen.mode;
+    activeRecordMuxerCodec = chosen.muxerCodec;
+
     muxer = new Mp4Muxer.Muxer({
         target: new Mp4Muxer.ArrayBufferTarget(),
         video: {
-            codec: "avc",
+            codec: activeRecordMuxerCodec,
             width: videoWidth,
             height: videoHeight,
         },
@@ -1467,8 +1524,14 @@ async function renderCanvasToVideoFrameAndEncode({
         duration: Math.round(1e6 / videofps),
     });
 
-    const keyFrame = (frameNumber % (videofps * 2)) === 0;
-    videoEncoder.encode(frame, { keyFrame });
+    const keyFrame = (frameNumber % Math.max(1, videofps)) === 0;
+    const encodeOpts = { keyFrame };
+    if(activeRecordMode === "quantizer" && activeRecordMuxerCodec === "avc"){
+        encodeOpts.avc = { quantizer: 18 };
+    } else if(activeRecordMode === "vp9-quantizer" && activeRecordMuxerCodec === "vp9"){
+        encodeOpts.vp9 = { quantizer: 20 };
+    }
+    videoEncoder.encode(frame, encodeOpts);
     frame.close();
 }
 
