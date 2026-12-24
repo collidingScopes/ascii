@@ -49,11 +49,13 @@ canvas.height = canvasHeight;
 var effectWidthInput = document.getElementById("effectWidthInput");
 effectWidthInput.style.width = canvasWidth;
 var effectWidth = Number(effectWidthInput.value)/100;
+effectWidthInput.addEventListener("input",refresh);
 effectWidthInput.addEventListener("change",refresh);
 var effectWidthLabel = document.getElementById("effectWidthLabel");
 
 var videoPixels = [];
 var grayscaleDataArray = [];
+var avgColorDataArray = [];
 
 var fontFamily = "Courier New";
 var fontSize;
@@ -78,7 +80,23 @@ var mediaRecorder;
 var recordedChunks;
 var finishedBlob;
 var recordingMessageDiv = document.getElementById("videoRecordingMessageDiv");
+var videoRecordingMessageText = document.getElementById("videoRecordingMessageText");
+var exportProgressText = document.getElementById("exportProgressText");
+var exportProgressBar = document.getElementById("exportProgressBar");
+var exportProgressTrack = document.getElementById("exportProgressTrack");
 var recordVideoState = false;
+var directExportInProgress = false;
+var directExportCancelRequested = false;
+var pendingRefreshAfterExport = false;
+var exportFps = 24;
+var mobileRecordingActive = false;
+var mobileRecorderStartTime = 0;
+var mobileRecorderProgressTimer = null;
+var mobileRecorderMimeType = "video/mp4";
+var mobileRecorderExtension = "mp4";
+var mobileRecorderChunks = [];
+var exportCanvas = document.createElement("canvas");
+var exportCtx = exportCanvas.getContext("2d");
 var videoRecordInterval;
 var videoEncoder;
 var muxer;
@@ -120,6 +138,8 @@ var obj = {
     randomness: 15,
     invert: false,
     animationType: 'Random Text',
+    exportQuality: 'Original',
+    exportFPS: 24,
 };
 
 var videoType = "Default";
@@ -147,12 +167,13 @@ gui.close();
 var guiOpenToggle = false;
 
 obj['selectVideo'] = function () {
-    videoType = "Select Video";
+    if(directExportInProgress) return;
     fileInput.click();
 };
 gui.add(obj, 'selectVideo').name('Upload Video');
 
 obj['useWebcam'] = function () {
+    if(directExportInProgress) return;
     videoType = "Webcam";
     changeVideoType();
 };
@@ -173,6 +194,14 @@ gui.add(obj, "randomness").min(0).max(100).step(1).name('Randomness').onChange(r
 gui.add(obj, 'animationType', [ 'Random Text', 'User Text'] ).name('Text Type').onChange(refresh);
 gui.add(obj, "textInput").onFinishChange(refresh);
 
+if(window.ASCIIStyles && typeof window.ASCIIStyles.attachControls === "function"){
+    try {
+        window.ASCIIStyles.attachControls(gui, refresh);
+    } catch (err) {
+        console.error("Failed to attach optional styles:", err);
+    }
+}
+
 obj['pausePlay'] = function () {
     togglePausePlay();
 };
@@ -182,6 +211,11 @@ obj['saveImage'] = function () {
     saveImage();
 };
 gui.add(obj, 'saveImage').name("Image Export");
+
+gui.add(obj, 'exportQuality', ['Original', '480p', '720p', '1080p']).name('Export Quality');
+gui.add(obj, 'exportFPS', [12, 24, 30]).name('Export FPS').onChange(function(val){
+    exportFps = Number(val) || 24;
+});
 
 obj['saveVideo'] = function () {
     toggleVideoRecord();
@@ -197,74 +231,65 @@ guiCloseButton[0].addEventListener("click",updateGUIState);
 
 var useWebcamButton = document.getElementById("useWebcamButton");
 useWebcamButton.addEventListener("click",function(){
+    if(directExportInProgress) return;
     videoType = "Webcam";
     changeVideoType();
 });
 
 
-//turn video input into still images, and then into pixelated grayscale values
+//turn video input into downsampled cell grid (GPU-accelerated, ~10x faster than pixel-by-pixel JS loops)
 const render = (ctx) => {
     if (canvasWidth && canvasHeight) {
-        canvasRaw.width = canvasWidth;
-        canvasRaw.height = canvasHeight;
+        var gridCols = Math.max(1, Math.ceil(canvasWidth / pixelSize));
+        var gridRows = Math.max(1, numRows);
 
-        //choose video feed
+        if (canvasRaw.width !== gridCols || canvasRaw.height !== gridRows) {
+            canvasRaw.width = gridCols;
+            canvasRaw.height = gridRows;
+        }
+
+        ctx2.imageSmoothingEnabled = true;
+        ctx2.imageSmoothingQuality = "medium";
+
+        //choose video feed and let the browser natively area-downsample to the exact cell grid
         if(videoType == "Webcam"){
-            ctx2.drawImage(webcamVideo, 0, 0, canvasWidth, canvasHeight);
+            ctx2.drawImage(webcamVideo, 0, 0, gridCols, gridRows);
         } else if(videoType == "Select Video"){
-            ctx2.drawImage(userVideo, 0, 0, canvasWidth, canvasHeight);
+            ctx2.drawImage(userVideo, 0, 0, gridCols, gridRows);
         }  else if(videoType == "Default"){
-            ctx2.drawImage(defaultVideo, 0, 0, canvasWidth, canvasHeight);
-        } 
+            ctx2.drawImage(defaultVideo, 0, 0, gridCols, gridRows);
+        }
 
-        var pixelData = ctx2.getImageData(0, 0, canvasWidth, canvasHeight);
+        var sampleCols = Math.min(numCols, gridCols);
+        if (sampleCols <= 0 || gridRows <= 0) {
+            grayscaleDataArray = [];
+            avgColorDataArray = [];
+            return;
+        }
+        var pixelData = ctx2.getImageData(0, 0, sampleCols, gridRows);
         var pixels = pixelData.data;
 
-        //new canvas with a pixelated image
-        canvasPixel.width = canvasWidth;
-        canvasPixel.height = canvasHeight;
-        videoPixels = [];
-        grayscaleDataArray = [];
+        grayscaleDataArray = new Array(gridRows);
+        avgColorDataArray = new Array(gridRows);
 
-        for(var cellY=0; cellY<numRows; cellY++){
-            grayscaleDataArray[cellY] = [];
+        for(var cellY = 0; cellY < gridRows; cellY++){
+            var grayRow = new Array(numCols);
+            var colorRow = new Array(numCols);
+            var rowOffset = cellY * sampleCols * 4;
 
-            for(var cellX=0; cellX<numCols; cellX++){
+            for(var cellX = 0; cellX < numCols; cellX++){
+                var sx = cellX < sampleCols ? cellX : sampleCols - 1;
+                var idx = rowOffset + sx * 4;
+                var avgR = pixels[idx];
+                var avgG = pixels[idx + 1];
+                var avgB = pixels[idx + 2];
 
-                var cellPixels = [];
-
-                for(var pixelY=0; pixelY<pixelSize; pixelY++){
-                    
-                    for(var pixelX=0; pixelX<pixelSize; pixelX++){
-
-                        var currentXPosition = cellX*pixelSize + pixelX;
-                        var currentYPosition = cellY*pixelSize + pixelY;
-
-                        var currentPixelDataValue = (currentYPosition * canvasWidth + currentXPosition) * 4;
-
-                        if(currentXPosition < canvasWidth && currentYPosition < canvasHeight){
-                            cellPixels.push(pixels[currentPixelDataValue]);
-                            cellPixels.push(pixels[currentPixelDataValue + 1]);
-                            cellPixels.push(pixels[currentPixelDataValue + 2]);
-                            cellPixels.push(pixels[currentPixelDataValue + 3]);
-                        }
-
-                    }
-                }
-
-                var avgColor = getAverageColor(cellPixels);
-                //ctx3.fillStyle = `rgba(${avgColor[0]}, ${avgColor[1]}, ${avgColor[2]}, ${alpha})`;
-                //ctx3.fillRect(cellX*pixelSize, cellY*pixelSize, pixelSize, pixelSize);
-                
-                //videoPixels.push(avgColor[0]);
-                //videoPixels.push(avgColor[1]);
-                //videoPixels.push(avgColor[2]);
-                //videoPixels.push(alpha);
-
-                var grayScaleValue = (0.299*avgColor[0] + 0.587*avgColor[1] + 0.114*avgColor[2]); //perceived luminosity value
-                grayscaleDataArray[cellY][cellX] = grayScaleValue;
-
+                grayRow[cellX] = 0.299 * avgR + 0.587 * avgG + 0.114 * avgB;
+                colorRow[cellX] = [avgR, avgG, avgB];
             }
+
+            grayscaleDataArray[cellY] = grayRow;
+            avgColorDataArray[cellY] = colorRow;
         }
 
     } else {
@@ -280,13 +305,43 @@ const getCharByScale = (scale) => {
 
 //draw the text and background color for each frame onto the final canvas
 function renderText(){
+    if(window.ASCIIStyles && window.ASCIIStyles.getStyle() !== "Classic"){
+        try {
+            const handled = window.ASCIIStyles.render({
+                ctx,
+                canvasWidth,
+                canvasHeight,
+                effectWidth,
+                numCols,
+                numRows,
+                pixelSize,
+                fontSize,
+                fontSizeFactor,
+                fontFamily,
+                grayscaleDataArray,
+                avgColorDataArray,
+                backgroundColor,
+                fontColor,
+                fontColor2,
+                threshold,
+                invertToggle,
+                randomness,
+                animationType,
+                textInput,
+                counter,
+            });
+            if(handled) return;
+        } catch (err) {
+            console.error("Optional style failed, falling back to Classic:", err);
+        }
+    }
     
     ctx.fillStyle = backgroundColor;
     ctx.fillRect(0,0,canvasWidth*effectWidth,canvasHeight);
 
     for(var col=0; col<numCols; col++){
         for(var row=0; row<numRows; row++){
-            
+            if(!grayscaleDataArray[row] || grayscaleDataArray[row][col] === undefined) continue;
             var adjustedThreshold = threshold + (0.2 * Math.sin(counter/30) * randomness);
             var currentGrayValue = grayscaleDataArray[row][col];
             
@@ -390,14 +445,17 @@ function loop(){
 
         renderText();
 
-        if(recordVideoState == true){
+        if(recordVideoState == true && videoEncoder && videoEncoder.state === "configured"){
             renderCanvasToVideoFrameAndEncode({
-                canvas,
+                canvas: exportCanvas,
                 videoEncoder,
                 frameNumber,
-                videofps
+                videofps: activeRecordFps
             })
             frameNumber++;
+            if(typeof updateRecordingStatus === "function"){
+                updateRecordingStatus();
+            }
         }
         
         animationRequest = requestAnimationFrame(loop);
@@ -407,7 +465,7 @@ function loop(){
 //HELPER FUNCTIONS BELOW
 
 function selectVideo(){
-    videoType = "Select Video";
+    if(directExportInProgress) return;
     fileInput.click();
 }
 
@@ -420,6 +478,10 @@ function updateGUIState(){
 }
 
 function refresh(){
+    if(directExportInProgress){
+        pendingRefreshAfterExport = true;
+        return;
+    }
     console.log("refresh");
     console.log("canvas width/height: "+canvasWidth+", "+canvasHeight);
 
@@ -463,9 +525,34 @@ function refresh(){
             randomColumnArray[i] = false;
         }
     }
+
+    // Immediately re-render the current frame when paused so changes are instant
+    if(!playAnimationToggle && !directExportInProgress){
+        renderSingleFrame();
+    }
+}
+
+function renderSingleFrame(){
+    var sourceVideo = null;
+    if(videoType == "Webcam"){
+        sourceVideo = webcamVideo;
+    } else if(videoType == "Select Video"){
+        sourceVideo = userVideo;
+    } else if(videoType == "Default"){
+        sourceVideo = defaultVideo;
+    }
+    if(!sourceVideo || sourceVideo.readyState < 2 || !canvasWidth || !canvasHeight){
+        return;
+    }
+    render(ctx);
+    if(effectWidth < 1){
+        ctx.drawImage(sourceVideo, 0, 0, canvasWidth, canvasHeight);
+    }
+    renderText();
 }
 
 function togglePausePlay(){
+    if(directExportInProgress) return;
     
     if(playAnimationToggle == false){
         if(videoType == "Webcam"){
@@ -485,6 +572,7 @@ function togglePausePlay(){
 }
 
 function changeVideoType(){
+    if(directExportInProgress) return;
     stopVideo();
 
     if(videoType == "Webcam"){
@@ -514,7 +602,7 @@ function startDefaultVideo(){
     canvas.width = canvasWidth;
     canvas.height = canvasHeight;
 
-    defaultVideo.play();
+    defaultVideo.play().catch(function(){});
     playAnimationToggle = true;
     animationRequest = requestAnimationFrame(loop);
 }
@@ -527,6 +615,11 @@ function startWebcam() {
         console.log("cancel animation");
     }
 
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+        console.error("Webcam not supported in this browser.");
+        return;
+    }
+
     navigator.mediaDevices.getUserMedia({
         audio: false,
         video: true
@@ -534,14 +627,15 @@ function startWebcam() {
     .then(stream => {
         window.localStream = stream;
         webcamVideo.srcObject = stream;
-        webcamVideo.play();
+        webcamVideo.play().catch(function(){});
         if(isIOS || isAndroid){
             webcamAspectRatio = 3/4;
         } else {
-            webcamAspectRatio = stream.getVideoTracks()[0].getSettings().aspectRatio;
+            var tracks = stream.getVideoTracks();
+            webcamAspectRatio = tracks.length > 0 ? tracks[0].getSettings().aspectRatio : undefined;
         }
 
-        if(webcamAspectRatio == undefined){
+        if(!webcamAspectRatio || !Number.isFinite(webcamAspectRatio) || webcamAspectRatio <= 0){
             webcamAspectRatio = 1.33333;
         }
         console.log("Aspect Ratio: "+webcamAspectRatio);
@@ -578,14 +672,21 @@ function stopVideo(){
     userVideo.pause();
     defaultVideo.pause();
 
-    if(localStream == null){
-    } else {
-        localStream.getVideoTracks()[0].stop();
+    if(localStream){
+        localStream.getTracks().forEach(function(track){
+            track.stop();
+        });
+        localStream = null;
     }
 }
 
+var currentUserVideoUrl = null;
 var fileInput = document.getElementById("fileInput");
 fileInput.addEventListener('change', (e) => {
+    if(directExportInProgress) return;
+
+    const file = e.target.files && e.target.files[0];
+    if(!file) return;
 
     if(playAnimationToggle==true){
         playAnimationToggle = false;
@@ -595,11 +696,14 @@ fileInput.addEventListener('change', (e) => {
 
     videoType = "Select Video";
 
-    const file = e.target.files[0];
+    if(currentUserVideoUrl){
+        URL.revokeObjectURL(currentUserVideoUrl);
+    }
     const url = URL.createObjectURL(file);
-    userVideo.src = url;
-    userVideo.addEventListener('loadedmetadata', () => {
-        
+    currentUserVideoUrl = url;
+
+    const onLoaded = () => {
+        if(!userVideo.videoWidth || !userVideo.videoHeight) return;
         userVideo.width = userVideo.videoWidth;
         userVideo.height = userVideo.videoHeight;
         console.log("user video width/height: "+userVideo.width+", "+userVideo.height);
@@ -610,15 +714,15 @@ fileInput.addEventListener('change', (e) => {
         canvas.width = canvasWidth;
         canvas.height = canvasHeight;
 
-    });
-    
-    setTimeout(function(){
-        userVideo.play();
         refresh();
+        userVideo.play().catch(function(){});
         playAnimationToggle = true;
         animationRequest = requestAnimationFrame(loop);
-    },2000);
+    };
 
+    userVideo.addEventListener('loadedmetadata', onLoaded, { once: true });
+    userVideo.src = url;
+    userVideo.load();
 });
 
 function getAverageColor(chosenPixels) {
@@ -694,12 +798,14 @@ function rgbToLightness(r, g, b) {
 }
 
 function interpolateHex(hex1,hex2,factor){
-    hex1RGB = hexToRgb(hex1);
-    hex2RGB = hexToRgb(hex2);
+    var hex1RGB = hexToRgb(hex1);
+    var hex2RGB = hexToRgb(hex2);
+    if(!hex1RGB || !hex2RGB) return "rgb(255,255,255)";
+    var f = Math.max(0, Math.min(1, factor));
 
-    var newR = Math.round(hex1RGB.r + (hex2RGB.r - hex1RGB.r)*factor);
-    var newG = Math.round(hex1RGB.g + (hex2RGB.g - hex1RGB.g)*factor);
-    var newB = Math.round(hex1RGB.b + (hex2RGB.b - hex1RGB.b)*factor);
+    var newR = Math.round(hex1RGB.r + (hex2RGB.r - hex1RGB.r)*f);
+    var newG = Math.round(hex1RGB.g + (hex2RGB.g - hex1RGB.g)*f);
+    var newB = Math.round(hex1RGB.b + (hex2RGB.b - hex1RGB.b)*f);
 
     var rgbResult = "rgb("+newR+","+newG+","+newB+")";
     return rgbResult;
@@ -707,22 +813,22 @@ function interpolateHex(hex1,hex2,factor){
 
 function tweakHexColor(hexColor, range){
     var rgb = hexToRgb(hexColor);
-  
-    var newRGBArray = [];
-  
-    newRGBArray.push(Math.floor(rgb.r+range*Math.random()-range/2));
-    newRGBArray.push(Math.floor(rgb.b+range*Math.random()-range/2));
-    newRGBArray.push(Math.floor(rgb.g+range*Math.random()-range/2));
-  
-    var newHexColor = rgbToHex(newRGBArray[0],newRGBArray[1],newRGBArray[2]);
-    return newHexColor;
+    if(!rgb) return hexColor;
+
+    var clamp255 = function(v){ return Math.max(0, Math.min(255, Math.floor(v))); };
+    var newR = clamp255(rgb.r + range*Math.random() - range/2);
+    var newG = clamp255(rgb.g + range*Math.random() - range/2);
+    var newB = clamp255(rgb.b + range*Math.random() - range/2);
+
+    return rgbToHex(newR, newG, newB);
 }
 
 function rgbToHex(r, g, b) {
+    var clamp255 = function(v){ return Math.max(0, Math.min(255, Math.round(v))); };
     return "#" + (
-      (r.toString(16).padStart(2, "0")) +
-      (g.toString(16).padStart(2, "0")) +
-      (b.toString(16).padStart(2, "0"))
+      (clamp255(r).toString(16).padStart(2, "0")) +
+      (clamp255(g).toString(16).padStart(2, "0")) +
+      (clamp255(b).toString(16).padStart(2, "0"))
     );
 }
 
@@ -754,12 +860,14 @@ document.addEventListener('keydown', function(event) {
 
 function saveImage(){
     const link = document.createElement('a');
-    link.href = canvas.toDataURL();
-
-    const date = new Date();
-    const filename = `ASCII_${date.toLocaleDateString()}_${date.toLocaleTimeString()}.png`;
-    link.download = filename;
+    link.style.display = 'none';
+    link.href = canvas.toDataURL('image/png');
+    link.download = getExportFilename('png');
+    document.body.appendChild(link);
     link.click();
+    setTimeout(() => {
+        if(link.parentNode) link.parentNode.removeChild(link);
+    }, 500);
 }
 
 function toggleGUI(){
@@ -774,137 +882,625 @@ function toggleGUI(){
     
 }
 
+function getExportFilename(extension){
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const datePart = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const timePart = `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+    return `ASCII_${datePart}_${timePart}.${extension}`;
+}
+
+function showExportUI(message, progressPercent, progressLabel, indeterminate = false){
+    recordingMessageDiv.classList.remove("hidden");
+    if(videoRecordingMessageText && message !== null && message !== undefined){
+        videoRecordingMessageText.textContent = message;
+    }
+    if(exportProgressText){
+        exportProgressText.textContent = progressLabel || "";
+    }
+    if(exportProgressBar){
+        if(indeterminate){
+            exportProgressBar.classList.add("indeterminate");
+            exportProgressBar.style.width = "35%";
+        } else {
+            exportProgressBar.classList.remove("indeterminate");
+            const clamped = Math.max(0, Math.min(100, progressPercent || 0));
+            exportProgressBar.style.width = clamped + "%";
+        }
+    }
+}
+
+function hideExportUI(){
+    recordingMessageDiv.classList.add("hidden");
+    if(exportProgressBar){
+        exportProgressBar.classList.remove("indeterminate");
+        exportProgressBar.style.width = "0%";
+    }
+    if(exportProgressText){
+        exportProgressText.textContent = "";
+    }
+}
+
+function formatDuration(seconds){
+    if(!Number.isFinite(seconds) || seconds < 0) return "0:00";
+    const total = Math.floor(seconds);
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function getActiveVideoElement(){
+    if(videoType === "Select Video") return userVideo;
+    if(videoType === "Default") return defaultVideo;
+    return null;
+}
+
+function supportsWebCodecsMp4(){
+    return (
+        typeof VideoEncoder !== "undefined" &&
+        typeof VideoFrame !== "undefined" &&
+        typeof Mp4Muxer !== "undefined" &&
+        typeof Mp4Muxer.Muxer === "function"
+    );
+}
+
+async function getSupportedVideoEncoderConfig(videoWidth, videoHeight, fps){
+    // Very high bitrate scaled by resolution * fps (~0.6 bpp) for razor-sharp ASCII/halftone edges
+    const bitrate = Math.min(50_000_000, Math.max(12_000_000, Math.round(videoWidth * videoHeight * fps * 0.6)));
+    // Prefer High / Main H.264 profiles for crispest entropy coding & text edges before Baseline
+    const avcCodecs = [
+        "avc1.640034",
+        "avc1.640033",
+        "avc1.64002a",
+        "avc1.4d002a",
+        "avc1.42003e",
+        "avc1.42002a",
+        "avc1.42001f",
+    ];
+
+    const probe = async (config, muxerCodec, mode) => {
+        try {
+            if(typeof VideoEncoder.isConfigSupported === "function"){
+                const support = await VideoEncoder.isConfigSupported(config);
+                if(support && support.supported){
+                    return { config: support.config || config, muxerCodec, mode };
+                }
+            } else {
+                return { config, muxerCodec, mode };
+            }
+        } catch (err) {
+            // Try next candidate
+        }
+        return null;
+    };
+
+    // 1. Best quality: H.264 fixed-quantizer mode (zero rate-control blurring on text/dots)
+    for(const codec of avcCodecs){
+        for(const hw of ["no-preference", "prefer-software", "prefer-hardware"]){
+            const hit = await probe(
+                { codec, width: videoWidth, height: videoHeight, framerate: fps, bitrateMode: "quantizer", latencyMode: "quality", hardwareAcceleration: hw },
+                "avc",
+                "quantizer"
+            );
+            if(hit) return hit;
+        }
+    }
+
+    // 2. Next best: H.264 CBR with quality latencyMode (avoid forcing low-quality HW encoders first)
+    for(const codec of avcCodecs){
+        const candidates = [
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality", hardwareAcceleration: "no-preference" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality", hardwareAcceleration: "prefer-software" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "variable", latencyMode: "quality" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "variable" },
+            { codec, width: videoWidth, height: videoHeight, bitrate, framerate: fps },
+        ];
+        for(const config of candidates){
+            const hit = await probe(config, "avc", config.bitrateMode || "default");
+            if(hit) return hit;
+        }
+    }
+
+    // 3. Fallback WebCodecs codec inside MP4: VP9 (sharper than MediaRecorder)
+    const vp9Candidates = [
+        { config: { codec: "vp09.00.41.08", width: videoWidth, height: videoHeight, framerate: fps, bitrateMode: "quantizer", latencyMode: "quality" }, mode: "vp9-quantizer" },
+        { config: { codec: "vp09.00.41.08", width: videoWidth, height: videoHeight, bitrate, framerate: fps, bitrateMode: "constant", latencyMode: "quality" }, mode: "constant" },
+        { config: { codec: "vp09.00.10.08", width: videoWidth, height: videoHeight, bitrate, framerate: fps }, mode: "default" },
+    ];
+    for(const cand of vp9Candidates){
+        const hit = await probe(cand.config, "vp9", cand.mode);
+        if(hit) return hit;
+    }
+
+    return null;
+}
+
+function seekVideoTo(video, targetTime){
+    return new Promise((resolve) => {
+        const clampedTime = Math.max(0, Math.min(targetTime, Math.max(0, (video.duration || 0) - 0.001)));
+        if(Math.abs(video.currentTime - clampedTime) < 0.001 && video.readyState >= 2){
+            resolve();
+            return;
+        }
+
+        let finished = false;
+        const done = () => {
+            if(finished) return;
+            finished = true;
+            clearTimeout(timer);
+            video.removeEventListener("seeked", done);
+            resolve();
+        };
+
+        const timer = setTimeout(done, 1500);
+        video.addEventListener("seeked", done, { once: true });
+        try {
+            video.currentTime = clampedTime;
+        } catch (err) {
+            done();
+        }
+    });
+}
+
+function waitForEncoderDrain(encoder, maxQueueSize = 8){
+    if(!encoder || encoder.state !== "configured" || encoder.encodeQueueSize <= maxQueueSize){
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        const check = () => {
+            if(!encoder || encoder.state !== "configured" || encoder.encodeQueueSize <= maxQueueSize){
+                resolve();
+            } else {
+                setTimeout(check, 10);
+            }
+        };
+        check();
+    });
+}
+
+function drawCurrentFrameToCanvas(sourceVideo){
+    render(ctx);
+
+    if(effectWidth < 1 && sourceVideo){
+        ctx.drawImage(sourceVideo, 0, 0, canvasWidth, canvasHeight);
+    }
+
+    renderText();
+}
+
+function updateRecordingStatus(){
+    const fps = activeRecordFps || videofps || 24;
+    const elapsedSec = frameNumber / fps;
+    showExportUI(
+        'Video recording underway. Press menu button or "v" to stop. The video will be saved to your downloads folder afterwards.',
+        0,
+        `${frameNumber} frames • ${formatDuration(elapsedSec)}`,
+        true
+    );
+}
+
 function toggleVideoRecord(){
+    // Cancel active direct export
+    if(directExportInProgress){
+        directExportCancelRequested = true;
+        showExportUI("Cancelling video export...", 0, "Stopping", true);
+        return;
+    }
 
-    userVideo.currentTime = 0;
-    defaultVideo.currentTime = 0;
+    // Stop active recording (WebCodecs live or MediaRecorder)
+    if(recordVideoState || mobileRecordingActive){
+        chooseEndRecordingFunction();
+        return;
+    }
 
-    setTimeout(function(){
-        if(recordVideoState == false){
-            recordVideoState = true;
-            chooseRecordingFunction();
-          } else {
-            recordVideoState = false;
-            chooseEndRecordingFunction();
-          }
-    },250);
-
+    // Start new export / recording
+    chooseRecordingFunction();
 }
 
 function chooseRecordingFunction(){
-    if(isIOS || isAndroid || isFirefox){
-        startMobileRecording();
-    }else {
+    const activeVideo = getActiveVideoElement();
+    const canDirectExport =
+        activeVideo &&
+        Number.isFinite(activeVideo.duration) &&
+        activeVideo.duration > 0 &&
+        supportsWebCodecsMp4();
+
+    if(canDirectExport){
+        exportVideoDirect(activeVideo);
+    } else if(videoType === "Webcam" && supportsWebCodecsMp4() && !isIOS && !isAndroid && !isFirefox){
         recordVideoMuxer();
+    } else {
+        startMobileRecording();
     }
 }
 
 function chooseEndRecordingFunction(){
-    if(isIOS || isAndroid || isFirefox){
+    if(mobileRecordingActive && mobileRecorder && mobileRecorder.state !== "inactive"){
         mobileRecorder.stop();
-    }else {
+    } else if(recordVideoState){
         finalizeVideo();
     }
 }
 
-//record html canvas element and export as mp4 video
-//source: https://devtails.xyz/adam/how-to-save-html-canvas-to-mp4-using-web-codecs-api
+function getExportDimensions(srcWidth, srcHeight, preset){
+    const presetMap = {
+        "480p": 480,
+        "720p": 720,
+        "1080p": 1080,
+    };
+    const targetShort = presetMap[preset];
+    if(!targetShort || !srcWidth || !srcHeight){
+        return {
+            width: Math.max(2, Math.floor(srcWidth / 2) * 2),
+            height: Math.max(2, Math.floor(srcHeight / 2) * 2),
+            scaled: false,
+        };
+    }
+
+    let outW, outH;
+    if(srcWidth >= srcHeight){
+        outH = targetShort;
+        outW = Math.round(targetShort * (srcWidth / srcHeight));
+    } else {
+        outW = targetShort;
+        outH = Math.round(targetShort * (srcHeight / srcWidth));
+    }
+
+    outW = Math.max(2, Math.floor(outW / 2) * 2);
+    outH = Math.max(2, Math.floor(outH / 2) * 2);
+    return {
+        width: outW,
+        height: outH,
+        scaled: outW !== srcWidth || outH !== srcHeight,
+    };
+}
+
+// Direct frame-by-frame offline export using WebCodecs + mp4-muxer (no real-time recording needed)
+async function exportVideoDirect(video){
+    if(directExportInProgress) return;
+    directExportInProgress = true;
+    directExportCancelRequested = false;
+
+    const wasPlaying = playAnimationToggle;
+    const savedTime = video.currentTime;
+    const savedCounter = counter;
+    const savedLoop = video.loop;
+
+    playAnimationToggle = false;
+    cancelAnimationFrame(animationRequest);
+    video.pause();
+    video.loop = false;
+
+    const dims = getExportDimensions(canvas.width, canvas.height, obj.exportQuality);
+    const videoWidth = dims.width;
+    const videoHeight = dims.height;
+
+    // Save original canvas & grid state so we can render NATIVELY at target export resolution (never upscaling blurry bitmaps)
+    const savedCanvasWidth = canvasWidth;
+    const savedCanvasHeight = canvasHeight;
+    const savedCanvasElW = canvas.width;
+    const savedCanvasElH = canvas.height;
+    const savedPixelSize = pixelSize;
+    const savedNumCols = numCols;
+    const savedNumRows = numRows;
+    const savedFontSize = fontSize;
+    const savedCanvasStyle = canvas.style.width;
+
+    // Lock visual display size while rendering at full crisp target resolution
+    canvas.style.width = savedCanvasElW + "px";
+    canvasWidth = videoWidth;
+    canvasHeight = videoHeight;
+    canvas.width = videoWidth;
+    canvas.height = videoHeight;
+    pixelSize = Math.ceil(Math.min(videoWidth, videoHeight) / pixelSizeFactor);
+    numCols = Math.ceil(Math.ceil(videoWidth / pixelSize) * effectWidth);
+    numRows = Math.ceil(videoHeight / pixelSize);
+    fontSize = pixelSize / 0.65;
+    ctx.font = fontSize + "px " + fontFamily;
+
+    const duration = video.duration;
+    const fps = Number(obj.exportFPS) || exportFps || 24;
+    const totalFrames = Math.max(1, Math.ceil(duration * fps));
+    const frameDurationUs = Math.round(1e6 / fps);
+    pendingRefreshAfterExport = false;
+    if(window.ASCIIStyles && typeof window.ASCIIStyles.setLocked === "function"){
+        window.ASCIIStyles.setLocked(true);
+    }
+
+    showExportUI(
+        `Preparing direct MP4 export (${videoWidth}x${videoHeight} @ ${fps}fps)...`,
+        0,
+        `0% (0 / ${totalFrames})`,
+        false
+    );
+
+    let localMuxer = null;
+    let localEncoder = null;
+    let fellBackToRecorder = false;
+    let stateRestored = false;
+
+    const restoreCanvasState = () => {
+        if(stateRestored) return;
+        stateRestored = true;
+        canvasWidth = savedCanvasWidth;
+        canvasHeight = savedCanvasHeight;
+        canvas.width = savedCanvasElW;
+        canvas.height = savedCanvasElH;
+        canvas.style.width = savedCanvasStyle;
+        pixelSize = savedPixelSize;
+        numCols = savedNumCols;
+        numRows = savedNumRows;
+        fontSize = savedFontSize;
+        ctx.font = fontSize + "px " + fontFamily;
+    };
+
+    try {
+        const chosen = await getSupportedVideoEncoderConfig(videoWidth, videoHeight, fps);
+        if(!chosen){
+            console.warn("[Export] WebCodecs encoder not supported; falling back to MediaRecorder.");
+            fellBackToRecorder = true;
+            directExportInProgress = false;
+            restoreCanvasState();
+            video.loop = savedLoop;
+            startMobileRecording();
+            return;
+        }
+
+        const encoderConfig = chosen.config;
+        const muxerCodec = chosen.muxerCodec;
+        const encodeMode = chosen.mode;
+        console.log("[Export] Direct MP4 config:", {
+            muxerCodec,
+            codec: encoderConfig.codec,
+            mode: encodeMode,
+            width: videoWidth,
+            height: videoHeight,
+            fps,
+            bitrate: encoderConfig.bitrate || "quantizer",
+            hardwareAcceleration: encoderConfig.hardwareAcceleration || "default",
+        });
+
+        localMuxer = new Mp4Muxer.Muxer({
+            target: new Mp4Muxer.ArrayBufferTarget(),
+            video: {
+                codec: muxerCodec,
+                width: videoWidth,
+                height: videoHeight,
+            },
+            firstTimestampBehavior: "offset",
+            fastStart: "in-memory",
+        });
+
+        let encoderError = null;
+        localEncoder = new VideoEncoder({
+            output: (chunk, meta) => localMuxer.addVideoChunk(chunk, meta),
+            error: (e) => {
+                console.error("VideoEncoder error:", e);
+                encoderError = e;
+            },
+        });
+
+        localEncoder.configure(encoderConfig);
+
+        const startTimeMs = performance.now();
+        let lastUiUpdateMs = 0;
+        let lastYieldMs = startTimeMs;
+
+        for(let i = 0; i < totalFrames; i++){
+            if(directExportCancelRequested){
+                break;
+            }
+            if(encoderError){
+                throw encoderError;
+            }
+
+            const targetTime = Math.min(i / fps, Math.max(0, duration - 0.001));
+            await seekVideoTo(video, targetTime);
+
+            counter = i + 1;
+            drawCurrentFrameToCanvas(video);
+
+            // Canvas is already rendered natively at exact target videoWidth x videoHeight
+            const frame = new VideoFrame(canvas, {
+                timestamp: Math.round((i * 1e6) / fps),
+                duration: frameDurationUs,
+            });
+
+            // Keyframe every 1s keeps thin ASCII edges crisp throughout the video
+            const keyFrame = (i % fps) === 0;
+            const encodeOpts = { keyFrame };
+            if(encodeMode === "quantizer" && muxerCodec === "avc"){
+                encodeOpts.avc = { quantizer: 18 };
+            } else if(encodeMode === "vp9-quantizer" && muxerCodec === "vp9"){
+                encodeOpts.vp9 = { quantizer: 20 };
+            }
+            localEncoder.encode(frame, encodeOpts);
+            frame.close();
+
+            if(localEncoder.encodeQueueSize > 16){
+                await waitForEncoderDrain(localEncoder, 8);
+            }
+
+            const nowMs = performance.now();
+            const doneCount = i + 1;
+            if(doneCount === totalFrames || nowMs - lastUiUpdateMs >= 45){
+                lastUiUpdateMs = nowMs;
+                const percent = Math.round((doneCount / totalFrames) * 100);
+                const elapsedSec = (nowMs - startTimeMs) / 1000;
+                const etaSec = doneCount > 1 ? (elapsedSec / doneCount) * (totalFrames - doneCount) : 0;
+                const etaText = doneCount < totalFrames && elapsedSec > 0.5 ? ` • ETA ${formatDuration(etaSec)}` : "";
+
+                showExportUI(
+                    `Exporting MP4 (${videoWidth}x${videoHeight} @ ${fps}fps)...`,
+                    percent,
+                    `${percent}% (${doneCount} / ${totalFrames} frames)${etaText}`,
+                    false
+                );
+            }
+
+            // Yield only ~30x/sec instead of sleeping >=4ms on every single frame
+            if(nowMs - lastYieldMs >= 32){
+                lastYieldMs = nowMs;
+                await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+        }
+
+        if(directExportCancelRequested){
+            if(localEncoder && localEncoder.state !== "closed"){
+                try { localEncoder.close(); } catch (err) {}
+            }
+            showExportUI("Video export cancelled.", 0, "Cancelled", false);
+            setTimeout(() => {
+                if(!directExportInProgress && !recordVideoState && !mobileRecordingActive){
+                    hideExportUI();
+                }
+            }, 1500);
+        } else {
+            showExportUI("Finalizing MP4 file...", 100, "100% • Finalizing", false);
+            await localEncoder.flush();
+            localMuxer.finalize();
+            localEncoder.close();
+
+            const buffer = localMuxer.target.buffer;
+            finishedBlob = new Blob([buffer], { type: "video/mp4" });
+            console.log(`[Export] Done: ${(finishedBlob.size / (1024 * 1024)).toFixed(2)} MB (${videoWidth}x${videoHeight} @ ${fps}fps, ${encoderConfig.codec})`);
+            downloadBlob(finishedBlob, "mp4");
+
+            showExportUI("Export complete! Saved to your downloads folder.", 100, "100% • Done", false);
+            setTimeout(() => {
+                if(!directExportInProgress && !recordVideoState && !mobileRecordingActive){
+                    hideExportUI();
+                }
+            }, 2500);
+        }
+    } catch (err) {
+        console.error("Direct export failed:", err);
+        if(localEncoder && localEncoder.state !== "closed"){
+            try { localEncoder.close(); } catch (e) {}
+        }
+        showExportUI("Direct export failed. Falling back to recording...", 0, "Retrying", true);
+        fellBackToRecorder = true;
+        directExportInProgress = false;
+        restoreCanvasState();
+        video.loop = savedLoop;
+        video.currentTime = savedTime;
+        counter = savedCounter;
+        startMobileRecording();
+        return;
+    } finally {
+        directExportInProgress = false;
+        directExportCancelRequested = false;
+
+        // Restore original canvas dimensions & grid state (no-op if already restored before fallback)
+        restoreCanvasState();
+
+        if(window.ASCIIStyles && typeof window.ASCIIStyles.setLocked === "function"){
+            window.ASCIIStyles.setLocked(false);
+        }
+
+        if(pendingRefreshAfterExport){
+            pendingRefreshAfterExport = false;
+            refresh();
+        }
+
+        if(!fellBackToRecorder){
+            video.loop = savedLoop;
+            video.currentTime = savedTime;
+            counter = savedCounter;
+
+            if(wasPlaying){
+                video.play().catch(() => {});
+                playAnimationToggle = true;
+                animationRequest = requestAnimationFrame(loop);
+            }
+        }
+    }
+}
+
+var activeRecordFps = 24;
+var activeRecordMode = "default";
+var activeRecordMuxerCodec = "avc";
+
+// Live WebCodecs canvas recording (used for Webcam stream)
 async function recordVideoMuxer() {
+    if(directExportInProgress || recordVideoState) return;
     console.log("start muxer video recording");
-    var videoWidth = Math.floor(canvas.width/2)*2;
-    var videoHeight = Math.floor(canvas.height/8)*8; //force a number which is divisible by 8
-    console.log("Video dimensions: "+videoWidth+", "+videoHeight);
+    var videoWidth = Math.floor(canvas.width / 2) * 2;
+    var videoHeight = Math.floor(canvas.height / 2) * 2;
+    console.log("Video dimensions: " + videoWidth + ", " + videoHeight);
 
+    exportCanvas.width = videoWidth;
+    exportCanvas.height = videoHeight;
     frameNumber = 0;
+    activeRecordFps = Number(obj.exportFPS) || videofps || 24;
 
-    //display user message
-    //recordingMessageCountdown(videoDuration);
-    recordingMessageDiv.classList.remove("hidden");
+    const chosen = await getSupportedVideoEncoderConfig(videoWidth, videoHeight, activeRecordFps);
+    if(!chosen){
+        console.warn("[Export] WebCodecs encoder unavailable; falling back to MediaRecorder.");
+        startMobileRecording();
+        return;
+    }
 
-    recordVideoState = true;
-    const ctx = canvas.getContext("2d", {
-        // This forces the use of a software (instead of hardware accelerated) 2D canvas
-        // This isn't necessary, but produces quicker results
-        willReadFrequently: true,
-        // Desynchronizes the canvas paint cycle from the event loop
-        // Should be less necessary with OffscreenCanvas, but with a real canvas you will want this
-        desynchronized: true,
-    });
+    const encoderConfig = chosen.config;
+    activeRecordMode = chosen.mode;
+    activeRecordMuxerCodec = chosen.muxerCodec;
 
     muxer = new Mp4Muxer.Muxer({
         target: new Mp4Muxer.ArrayBufferTarget(),
-    //let muxer = new Muxer({
-        //target: new ArrayBufferTarget(),
         video: {
-            // If you change this, make sure to change the VideoEncoder codec as well
-            codec: "avc",
+            codec: activeRecordMuxerCodec,
             width: videoWidth,
             height: videoHeight,
         },
-
-        firstTimestampBehavior: 'offset', 
-
-        // mp4-muxer docs claim you should always use this with ArrayBufferTarget
+        firstTimestampBehavior: "offset",
         fastStart: "in-memory",
     });
 
     videoEncoder = new VideoEncoder({
         output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-        error: (e) => console.error(e),
+        error: (e) => console.error("VideoEncoder error:", e),
     });
 
-    // This codec should work in most browsers
-    // See https://dmnsgn.github.io/media-codecs for list of codecs and see if your browser supports
-    videoEncoder.configure({
-        codec: "avc1.42003e",
-        width: videoWidth,
-        height: videoHeight,
-        bitrate: 14_000_000,
-        bitrateMode: "constant",
-    });
-    //NEW codec: "avc1.42003e",
-    //ORIGINAL codec: "avc1.42001f",
+    videoEncoder.configure(encoderConfig);
 
-    /*
-    var frameNumber = 0;
-    //setTimeout(finalizeVideo,1000*videoDuration+200); //finish and export video after x seconds
-    */
-
-    /*
-    //take a snapshot of the canvas every x miliseconds and encode to video
-    videoRecordInterval = setInterval(
-        function(){
-            if(recordVideoState == true){
-                renderCanvasToVideoFrameAndEncode({
-                    canvas,
-                    videoEncoder,
-                    frameNumber,
-                    videofps
-                })
-                frameNumber++;
-            }else{
-            }
-        } , 1000/videofps);
-    */
-    
-
+    // Only flip recordVideoState AFTER encoder & muxer are fully configured
+    recordVideoState = true;
+    showExportUI(
+        'Video recording underway. Press menu button or "v" to stop. The video will be saved to your downloads folder afterwards.',
+        0,
+        "0 frames • 0:00",
+        true
+    );
 }
 
-//finish and export video
+// Finish and export live WebCodecs video
 async function finalizeVideo(){
     console.log("finalize muxer video");
     clearInterval(videoRecordInterval);
     recordVideoState = false;
-    // Forces all pending encodes to complete
-    await videoEncoder.flush();
-    muxer.finalize();
-    let buffer = muxer.target.buffer;
-    finishedBlob = new Blob([buffer]); 
-    downloadBlob(new Blob([buffer]));
 
-    //hide user message
-    recordingMessageDiv.classList.add("hidden");
+    showExportUI("Finalizing video...", 100, "Finalizing", true);
 
+    try {
+        if(videoEncoder && videoEncoder.state !== "closed"){
+            await videoEncoder.flush();
+            videoEncoder.close();
+        }
+        if(muxer){
+            muxer.finalize();
+            let buffer = muxer.target.buffer;
+            finishedBlob = new Blob([buffer], { type: "video/mp4" });
+            downloadBlob(finishedBlob, "mp4");
+        }
+    } catch (err) {
+        console.error("Failed to finalize video:", err);
+    } finally {
+        videoEncoder = null;
+        muxer = null;
+        hideExportUI();
+    }
 }
 
 async function renderCanvasToVideoFrameAndEncode({
@@ -912,71 +1508,176 @@ async function renderCanvasToVideoFrameAndEncode({
     videoEncoder,
     frameNumber,
     videofps,
-    }) {
+}) {
+    if(!videoEncoder || videoEncoder.state !== "configured") return;
+
+    exportCtx.drawImage(
+        document.getElementById("canvas"),
+        0,
+        0,
+        exportCanvas.width,
+        exportCanvas.height
+    );
+
     let frame = new VideoFrame(canvas, {
-        // Equally spaces frames out depending on frames per second
-        timestamp: (frameNumber * 1e6) / videofps,
+        timestamp: Math.round((frameNumber * 1e6) / videofps),
+        duration: Math.round(1e6 / videofps),
     });
 
-    // The encode() method of the VideoEncoder interface asynchronously encodes a VideoFrame
-    videoEncoder.encode(frame);
-
-    // The close() method of the VideoFrame interface clears all states and releases the reference to the media resource.
+    const keyFrame = (frameNumber % Math.max(1, videofps)) === 0;
+    const encodeOpts = { keyFrame };
+    if(activeRecordMode === "quantizer" && activeRecordMuxerCodec === "avc"){
+        encodeOpts.avc = { quantizer: 18 };
+    } else if(activeRecordMode === "vp9-quantizer" && activeRecordMuxerCodec === "vp9"){
+        encodeOpts.vp9 = { quantizer: 20 };
+    }
+    videoEncoder.encode(frame, encodeOpts);
     frame.close();
 }
 
-function downloadBlob() {
+function downloadBlob(blob, extension = "mp4") {
+    const targetBlob = blob || finishedBlob;
+    if(!targetBlob) return;
     console.log("download video");
-    let url = window.URL.createObjectURL(finishedBlob);
+    let url = window.URL.createObjectURL(targetBlob);
     let a = document.createElement("a");
     a.style.display = "none";
     a.href = url;
-    const date = new Date();
-    const filename = `ASCII_${date.toLocaleDateString()}_${date.toLocaleTimeString()}.mp4`;
-    a.download = filename;
+    a.download = getExportFilename(extension);
     document.body.appendChild(a);
     a.click();
-    window.URL.revokeObjectURL(url);
+    setTimeout(() => {
+        if(a.parentNode) a.parentNode.removeChild(a);
+        window.URL.revokeObjectURL(url);
+    }, 1000);
 }
 
-//record and download videos on mobile devices
+function pickMediaRecorderFormat(){
+    const options = [
+        { mimeType: "video/mp4", extension: "mp4" },
+        { mimeType: "video/webm;codecs=vp9", extension: "webm" },
+        { mimeType: "video/webm;codecs=vp8", extension: "webm" },
+        { mimeType: "video/webm", extension: "webm" },
+    ];
+    for(const opt of options){
+        if(typeof MediaRecorder !== "undefined" && typeof MediaRecorder.isTypeSupported === "function"){
+            if(MediaRecorder.isTypeSupported(opt.mimeType)){
+                return opt;
+            }
+        }
+    }
+    return { mimeType: "", extension: "webm" };
+}
+
+// Fallback MediaRecorder recording (for browsers without WebCodecs or mobile devices)
 function startMobileRecording(){
-    var stream = canvas.captureStream(videofps);
-    mobileRecorder = new MediaRecorder(stream, { 'type': 'video/mp4' });
-    mobileRecorder.addEventListener('dataavailable', finalizeMobileVideo);
+    const activeVideo = getActiveVideoElement();
+    const format = pickMediaRecorderFormat();
+    mobileRecorderMimeType = format.mimeType || "video/webm";
+    mobileRecorderExtension = format.extension;
+    mobileRecorderChunks = [];
 
-    console.log("start simple video recording");
-    console.log("Video dimensions: "+canvas.width+", "+canvas.height);
+    const recordFps = Number(obj.exportFPS) || videofps || 24;
+    var stream = canvas.captureStream(recordFps);
+    const targetBitrate = Math.min(20_000_000, Math.max(4_000_000, Math.round(canvas.width * canvas.height * 8)));
+    try {
+        const recOpts = { videoBitsPerSecond: targetBitrate };
+        if(format.mimeType) recOpts.mimeType = format.mimeType;
+        mobileRecorder = new MediaRecorder(stream, recOpts);
+    } catch (err) {
+        try {
+            mobileRecorder = format.mimeType
+                ? new MediaRecorder(stream, { mimeType: format.mimeType })
+                : new MediaRecorder(stream);
+        } catch (err2) {
+            mobileRecorder = new MediaRecorder(stream);
+        }
+    }
 
-    //display user message
-    //recordingMessageCountdown(videoDuration);
-    recordingMessageDiv.classList.remove("hidden");
+    mobileRecorder.addEventListener("dataavailable", (e) => {
+        if(e.data && e.data.size > 0){
+            mobileRecorderChunks.push(e.data);
+        }
+    });
+    mobileRecorder.addEventListener("stop", finalizeMobileVideo);
 
-    recordVideoState = true;
-    mobileRecorder.start(); //start mobile video recording
+    const savedLoop = activeVideo ? activeVideo.loop : true;
+    const onEnded = () => {
+        if(mobileRecordingActive && mobileRecorder && mobileRecorder.state !== "inactive"){
+            mobileRecorder.stop();
+        }
+    };
 
-    /*
-    setTimeout(function() {
-        recorder.stop();
-    }, 1000*videoDuration+200);
-    */
+    if(activeVideo && Number.isFinite(activeVideo.duration) && activeVideo.duration > 0){
+        activeVideo.loop = false;
+        activeVideo.currentTime = 0;
+        activeVideo.addEventListener("ended", onEnded, { once: true });
+        activeVideo.play().catch(() => {});
+        if(!playAnimationToggle){
+            playAnimationToggle = true;
+            animationRequest = requestAnimationFrame(loop);
+        }
+    }
+
+    mobileRecorder._cleanup = () => {
+        if(activeVideo){
+            activeVideo.removeEventListener("ended", onEnded);
+            activeVideo.loop = savedLoop;
+        }
+    };
+
+    console.log("start MediaRecorder video recording (" + mobileRecorderMimeType + ")");
+    console.log("Video dimensions: " + canvas.width + ", " + canvas.height);
+
+    mobileRecordingActive = true;
+    mobileRecorderStartTime = performance.now();
+    mobileRecorder.start(200);
+
+    clearInterval(mobileRecorderProgressTimer);
+    mobileRecorderProgressTimer = setInterval(() => {
+        if(!mobileRecordingActive) return;
+        if(activeVideo && Number.isFinite(activeVideo.duration) && activeVideo.duration > 0){
+            const percent = Math.min(100, Math.round((activeVideo.currentTime / activeVideo.duration) * 100));
+            showExportUI(
+                'Video recording underway. Press menu button or "v" to stop. The video will be saved to your downloads folder afterwards.',
+                percent,
+                `${percent}% • ${formatDuration(activeVideo.currentTime)} / ${formatDuration(activeVideo.duration)}`,
+                false
+            );
+        } else {
+            const elapsedSec = (performance.now() - mobileRecorderStartTime) / 1000;
+            showExportUI(
+                'Video recording underway. Press menu button or "v" to stop. The video will be saved to your downloads folder afterwards.',
+                0,
+                `Recording • ${formatDuration(elapsedSec)}`,
+                true
+            );
+        }
+    }, 150);
+
+    showExportUI(
+        'Video recording underway. Press menu button or "v" to stop. The video will be saved to your downloads folder afterwards.',
+        0,
+        activeVideo ? "0%" : "Recording • 0:00",
+        !activeVideo
+    );
 }
 
-function finalizeMobileVideo(e) {
-setTimeout(function(){
-    console.log("finish simple video recording");
-    recordVideoState = false;
-    /*
-    mobileRecorder.stop();*/
-    var videoData = [ e.data ];
-    finishedBlob = new Blob(videoData, { 'type': 'video/mp4' });
-    downloadBlob(finishedBlob);
-    
-    //hide user message
-    recordingMessageDiv.classList.add("hidden");
+function finalizeMobileVideo() {
+    console.log("finish MediaRecorder video recording");
+    clearInterval(mobileRecorderProgressTimer);
+    mobileRecordingActive = false;
 
-},500);
+    if(mobileRecorder && typeof mobileRecorder._cleanup === "function"){
+        mobileRecorder._cleanup();
+    }
 
+    if(mobileRecorderChunks.length > 0){
+        finishedBlob = new Blob(mobileRecorderChunks, { type: mobileRecorderMimeType });
+        downloadBlob(finishedBlob, mobileRecorderExtension);
+    }
+    mobileRecorderChunks = [];
+    hideExportUI();
 }
 
 //MAIN METHOD

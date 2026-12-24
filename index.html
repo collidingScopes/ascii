@@ -4,7 +4,7 @@
     <title>Video-to-ASCII</title>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <link rel="stylesheet" type="text/css" href="style.css">
+    <link rel="stylesheet" type="text/css" href="style.css?v=6">
     <script type="text/javascript" src="dat.gui-master/build/dat.gui.min.js"></script>
   
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -67,7 +67,13 @@
     </table>
 
     <div id="videoRecordingMessageDiv" class="hidden sticky-bottom">
-        Video recording underway. Press menu button or "v" to stop. The video will be saved to your downloads folder afterwards.
+        <div id="exportHeader">
+            <span id="videoRecordingMessageText">Video recording underway. Press menu button or "v" to stop. The video will be saved to your downloads folder afterwards.</span>
+            <span id="exportProgressText"></span>
+        </div>
+        <div id="exportProgressTrack">
+            <div id="exportProgressBar"></div>
+        </div>
     </div>
 
     <div id="notesDiv">
@@ -103,10 +109,10 @@
     <div id="linksDiv">
         <table id="infoMenuTable">
             <tr>
-                <td><button id="gitHubButton"class="socialMediaButton"><a href="https://github.com/collidingScopes/ascii" target="_blank" rel="noopener"><i class="fa-brands fa-github"></i></a></button></td>
+                <td><button id="gitHubButton" class="socialMediaButton"><a href="https://github.com/collidingScopes/ascii" target="_blank" rel="noopener"><i class="fa-brands fa-github"></i></a></button></td>
                 <td><button id="coffeeButton" class="socialMediaButton"><a href="https://www.buymeacoffee.com/stereoDrift" target="_blank" rel="noopener"><i class="fa-solid fa-heart"></i></a></button></td>
                 <td><button id="instagramButton" class="socialMediaButton"><a href="https://www.instagram.com/stereo.drift/" target="_blank" rel="noopener"><i class="fa-brands fa-instagram"></i></a></button></td>
-                <td><button id="xButton" class="socialMediaButton"><a class="x-link" href="https://x.com/measure_plan" target="_blank" rel="noopener">𝕏</i></a></button></td>
+                <td><button id="xButton" class="socialMediaButton"><a class="x-link" href="https://x.com/measure_plan" target="_blank" rel="noopener">𝕏</a></button></td>
                 <td><button id="emailButton" class="socialMediaButton"><a href="mailto:stereodriftvisuals@gmail.com" target="_blank" rel="noopener"><i class="fa-solid fa-envelope"></i></a></button></td>
             </tr>
         </table>
@@ -114,7 +120,8 @@
 
 </body>
 
-<script src="ASCII.js"></script>
+<script src="styles.js?v=4"></script>
+<script src="ASCII.js?v=10"></script>
 <script src="mp4-muxer-main/build/mp4-muxer.js"></script>
 
 </html>
